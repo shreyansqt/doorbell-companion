@@ -2,7 +2,7 @@ name: Android APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, android-telecom-call-ci]
     paths:
       - 'app/**'
       - '.github/workflows/android-apk.yml'
