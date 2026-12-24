@@ -173,6 +173,7 @@ describe('Doorbell Companion push relay', () => {
     assert.match(second.headers.get('Server-Timing'), /desc="hit"/);
 
     assert.equal(invites[0].ring_id, ringId);
+    assert.equal(invites[0].hint, undefined);
     assert.equal(invites[1].ring_id, ringId);
     assert.notEqual(invites[0].call_id, invites[1].call_id);
 
@@ -187,5 +188,9 @@ describe('Doorbell Companion push relay', () => {
     assert.equal(refreshed.status, 200);
     assert.match(refreshed.headers.get('Server-Timing'), /desc="miss"/);
     assert.equal(apnsCalls, 4);
+
+    const hinted = { ...validIosBody, data: { ...validIosBody.data, hint: ` ${'x'.repeat(120)} ` } };
+    await worker.fetch(postJson('/push/ios', hinted), apnsEnv);
+    assert.equal(invites.at(-1).hint, 'x'.repeat(100));
   });
 });

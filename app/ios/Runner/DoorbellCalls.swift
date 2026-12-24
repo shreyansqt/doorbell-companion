@@ -354,7 +354,9 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
       ?? (value["event_ms"] as? String).flatMap(Int64.init)
     let bell = camera.flatMap { home.selectedDoorbell(camera: $0) }.flatMap { $0.enabled ? $0 : nil }
     let update = CXCallUpdate()
-    update.localizedCallerName = bell?.name ?? name
+    // A short text from the ring, for example why the visitor rings. It replaces the doorbell name.
+    let hint = (value["hint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    update.localizedCallerName = hint.flatMap { $0.isEmpty ? nil : $0 } ?? bell?.name ?? name
     update.remoteHandle = CXHandle(type: .generic, value: bell?.name ?? name)
     update.hasVideo = true
     update.supportsHolding = false
