@@ -958,6 +958,8 @@ class CallActivity : Activity() {
         muteBtn.update(if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic, if (muted) "Unmute" else "Mute")
     }
 
+    internal val isOnScreen get() = callVisible
+
     override fun onStart() {
         super.onStart()
         callVisible = true

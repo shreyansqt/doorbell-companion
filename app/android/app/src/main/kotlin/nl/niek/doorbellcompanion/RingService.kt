@@ -266,9 +266,12 @@ object RingNotification {
             intent = callIntent(context, activeDoorbellName, activeCameraEntityId, ringId).putExtra("answer", true)
         }
         if (activity != null) {
+            val onScreen = activity.isOnScreen
             activity.answerCall()
-            return
+            if (onScreen) return
         }
+        // Android silences the microphone of a call screen nobody can see. From the
+        // background this needs the "Display over other apps" permission.
         try {
             context.startActivity(intent)
         } catch (e: RuntimeException) {
