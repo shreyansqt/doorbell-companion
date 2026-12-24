@@ -67,6 +67,16 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror motion/MotionTrackerTest.c -lm -o "$RUNNER_TEMP/motion-test"
           "$RUNNER_TEMP/motion-test"
 
+      # A fixed key lets a new build install over the old one.
+      - name: Restore the signing key
+        env:
+          DEBUG_KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE" ]; then
+            mkdir -p "$HOME/.android"
+            printf %s "$DEBUG_KEYSTORE" | base64 -d > "$HOME/.android/debug.keystore"
+          fi
+
       - name: Build APK
         run: |
           install -D ../.github/gradle/maven-central-mirror.init.gradle \
