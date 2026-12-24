@@ -36,8 +36,25 @@ import UserNotifications
     }
     calls.tokenChanged = { [weak self] in self?.syncPush() }
     calls.registerForVoIP()
+    scheduleLocalTestRing()
     discovery.didChange = { [weak self] in self?.channel?.invokeMethod("onDiscoveredInstances", arguments: $0) }
     return launched
+  }
+
+  /// Local test without push, for a build without a paid Apple account. Start the app with
+  /// `-testRingHint "DHL parcel expected"`: after 10 seconds it rings through CallKit.
+  private func scheduleLocalTestRing() {
+    guard let hint = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["testRingHint"]
+      as? String else { return }
+    let token = UIApplication.shared.beginBackgroundTask(withName: "Local test ring")
+    Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 10_000_000_000)
+      if let self, let bell = home.selectedDoorbell() {
+        calls.receiveIncomingCall(
+          ["camera_entity_id": bell.camera, "doorbell_name": bell.name, "hint": hint], completion: {})
+      }
+      UIApplication.shared.endBackgroundTask(token)
+    }
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
