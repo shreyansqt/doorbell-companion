@@ -15,7 +15,7 @@ For installation, compatibility, and setup, see the [project README](../README.m
 ## Android
 
 - A high-priority FCM push hits `RingService`, starting the Home Assistant connection and WebRTC offer at `t = 0 ms`—before Android finishes opening `CallActivity` full-screen on the lock screen.
-- Each ring is also a self-managed Android Telecom call ([`TelecomCall`](android/app/src/main/kotlin/nl/niek/doorbellcompanion/TelecomCall.kt)), so headsets, cars and watches can answer or hang up, and Android coordinates it with phone calls. Telecom chooses the audio device of an answered call.
+- Each ring is also a self-managed Android Telecom call ([`TelecomCall`](android/app/src/main/kotlin/nl/niek/doorbellcompanion/TelecomCall.kt)), so headsets, cars and watches can answer or hang up, and Android coordinates it with phone calls. Telecom chooses the audio device of an answered call. A headset answer while another app is in use opens the call screen only if **Display over other apps** is allowed for the app in Android settings.
 - Answering enables hardware echo-cancelled speakerphone and attaches the microphone when the camera's SDP answer accepts backchannel audio.
 - For call startup diagnostics, run `adb logcat -s DoorbellTiming:I DoorbellCompanion:I`.
 
