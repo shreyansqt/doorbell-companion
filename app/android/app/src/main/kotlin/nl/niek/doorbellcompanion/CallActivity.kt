@@ -131,7 +131,11 @@ class CallActivity : Activity() {
     private var firstFrameRendered = false
     private var fillScreen = true
     private var sharedCall: SharedCall? = null
-    private data class RetainedCall(val shared: SharedCall?, val retryNeeded: Boolean)
+    private var telecomCall: TelecomCall? = null
+    /** Another call has the audio. */
+    private var held = false
+    private val audible get() = focus.audible && !held
+    private data class RetainedCall(val shared: SharedCall?, val telecom: TelecomCall?, val retryNeeded: Boolean)
     private val audioRetryNeeded get() = answered && focus.playback == CallPlayback.OFF
     private var answered = false
     private var muted = false
@@ -206,7 +210,7 @@ class CallActivity : Activity() {
     }
 
     private fun showStatus() {
-        val waiting = answered && cameraLive && !focus.audible
+        val waiting = answered && cameraLive && !audible
         subtitle.text = if (waiting) "Live · Audio paused" else cameraStatus
         liveDot.setColor(if (cameraLive && !waiting) Color.parseColor("#34C759") else Color.parseColor("#FFB627"))
     }
@@ -449,7 +453,7 @@ class CallActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // A stale notification must never create a new camera session.
-        if (intent.action == CallPlaybackService.RETURN_TO_CALL) {
+        if (intent.action == CallPlaybackService.RETURN_TO_CALL || intent.action == CallPlaybackService.HANG_UP) {
             if (activeCall == null) stopService(Intent(this, CallPlaybackService::class.java))
             finish()
             return
@@ -696,6 +700,7 @@ class CallActivity : Activity() {
         if (startAnswered) {
             val restored = sameProcessState?.getBoolean("answered") == true
             if (restored) {
+                retained?.telecom?.let(::attachTelecomCall)
                 sharedCall = retained?.shared
                 sharedCall?.elsewhere = ::answeredElsewhere
             }
@@ -708,6 +713,10 @@ class CallActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == CallPlaybackService.RETURN_TO_CALL) return
+        if (intent.action == CallPlaybackService.HANG_UP) {
+            if (answered) dismissCall()
+            return
+        }
         // A notification from a previous visitor must never interrupt a newer call.
         if (intent.hasExtra(RingNotification.EXTRA_JOIN_RING)) return
         val incomingRingId = intent.getLongExtra(RingNotification.EXTRA_RING_ID, 0L)
@@ -723,6 +732,7 @@ class CallActivity : Activity() {
         }
         sharedCall?.finish()
         sharedCall = null
+        acceptTelecomCall(null)
         // A notification's Answer can reuse a muted View live screen.
         if (!answered || this.intent.getBooleanExtra("start_muted", false)) {
             muted = intent.getBooleanExtra("start_muted", false)
@@ -940,7 +950,7 @@ class CallActivity : Activity() {
     private fun toggleMute() {
         val remote = haRemote ?: return
         muted = !muted
-        remote.setMicMuted(muted)
+        remote.setMicMuted(muted || held)
         updateMuteButton()
     }
 
@@ -975,7 +985,12 @@ class CallActivity : Activity() {
             hasRingtone = RingNotification.ringtoneUri(this) != null,
             filter = getSystemService(NotificationManager::class.java).currentInterruptionFilter,
             throughDnd = throughDnd,
-            audioMode = audio.mode,
+            // Our own ringing Telecom call may switch the phone to ringtone mode.
+            audioMode = if (audio.mode == AudioManager.MODE_RINGTONE && RingNotification.hasTelecomCall()) {
+                AudioManager.MODE_NORMAL
+            } else {
+                audio.mode
+            },
             musicActive = audio.isMusicActive,
         )
     }
@@ -986,20 +1001,21 @@ class CallActivity : Activity() {
         )
         focus.refresh(requested)
         // A reconnected peer also needs the current state when focus didn't change.
-        haRemote?.setListening(focus.audible)
+        haRemote?.setListening(audible)
         updateAudioControls()
     }
 
     private fun startAnsweredAudio() {
+        if (held) telecomCall?.resume { setHeld(false) }
         focus.answerOrRetry()
-        haRemote?.setListening(focus.audible)
+        haRemote?.setListening(audible)
         updateAudioControls()
     }
 
     private fun updateAudioControls() {
         if (!answered) return
         showStatus()
-        if (focus.playback == CallPlayback.OFF) {
+        if (focus.playback == CallPlayback.OFF || held) {
             answer.update(R.drawable.ic_call, "Retry audio")
             answer.visibility = View.VISIBLE
         } else {
@@ -1008,6 +1024,10 @@ class CallActivity : Activity() {
     }
 
     private fun requestAudio(requested: CallPlayback): Int {
+        // Telecom holds the call audio focus itself and would refuse a second request.
+        if (requested == CallPlayback.ANSWERED && telecomCall?.isLive == true) {
+            return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
         val audio = getSystemService(AudioManager::class.java)
         val preview = requested == CallPlayback.PREVIEW
         val gain = if (preview) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK else AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
@@ -1023,7 +1043,7 @@ class CallActivity : Activity() {
             .setOnAudioFocusChangeListener({ change ->
                 if (audioFocusRequest !== focusReq) return@setOnAudioFocusChangeListener
                 focus.onChange(change)
-                haRemote?.setListening(focus.audible)
+                haRemote?.setListening(audible)
                 updateAudioControls()
             }, main)
             .build()
@@ -1058,6 +1078,8 @@ class CallActivity : Activity() {
             main.postDelayed(checkPreview, 1000)
         } else {
             audio.mode = AudioManager.MODE_IN_COMMUNICATION
+            // Telecom picks the headset, car or speaker.
+            if (telecomCall?.isLive == true) return
         }
         if (Build.VERSION.SDK_INT >= 31) {
             val devices = audio.availableCommunicationDevices
@@ -1089,7 +1111,30 @@ class CallActivity : Activity() {
         getSystemService(AudioManager::class.java).abandonAudioFocusRequest(request)
     }
 
-    override fun onRetainNonConfigurationInstance(): Any = RetainedCall(sharedCall, audioRetryNeeded)
+    override fun onRetainNonConfigurationInstance(): Any = RetainedCall(sharedCall, telecomCall, audioRetryNeeded)
+
+    internal fun acceptTelecomCall(call: TelecomCall?) {
+        telecomCall?.end()
+        telecomCall = null
+        held = false
+        if (call == null) return
+        attachTelecomCall(call)
+        call.answer()
+    }
+
+    private fun attachTelecomCall(call: TelecomCall) {
+        telecomCall = call
+        call.onEnd = { if (!isFinishing && !isDestroyed) dismissCall() }
+        call.onHold = ::setHeld
+    }
+
+    private fun setHeld(value: Boolean) {
+        if (isFinishing || isDestroyed) return
+        held = value
+        haRemote?.setMicMuted(muted || held)
+        haRemote?.setListening(audible)
+        updateAudioControls()
+    }
 
     internal fun acceptSharedCall(call: SharedCall) {
         sharedCall = call
@@ -1146,7 +1191,7 @@ class CallActivity : Activity() {
     private fun answerCamera() {
         val connection = haRemote
         val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        connection?.setMicMuted(muted)
+        connection?.setMicMuted(muted || held)
         connection?.answer(hasMic)
         val needsPermission = shouldRequestMicrophone(hasMic, microphoneRequested, connection?.talkback) {
             HomeAssistantAuth.supportsTwoWayAudio(this, activeCameraEntityId)
@@ -1156,7 +1201,7 @@ class CallActivity : Activity() {
         requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
     }
 
-    private fun answerCall(restored: Boolean = false, retryNeeded: Boolean = false) {
+    internal fun answerCall(restored: Boolean = false, retryNeeded: Boolean = false) {
         RingNotification.detachCall(this)
         if (!restored && ringId != 0L && !RingNotification.answer(ringId, this)) {
             finishFromRingEnd()
@@ -1203,6 +1248,7 @@ class CallActivity : Activity() {
         }
         RingNotification.detachCall(this)
         if (isFinishing) sharedCall?.finish()
+        if (!isChangingConfigurations) telecomCall?.end()
         if (isFinishing && !answered) {
             val stopped = RingNotification.stopIfCurrent(this, ringId)
             if (stopped || (ringId == 0L && !RingNotification.hasActiveRing())) {

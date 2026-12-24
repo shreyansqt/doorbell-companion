@@ -29,6 +29,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.MediaStore
 import android.provider.Settings
+import android.telecom.DisconnectCause
 import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -99,6 +100,7 @@ object RingNotification {
     data class ActiveRing(val ringId: Long, val doorbellName: String, val cameraEntityId: String?)
 
     private var sharedCall: SharedCall? = null
+    private var telecomCall: TelecomCall? = null
     private var activeRingId: Long = 0L
     private var activeDoorbellName: String = "Doorbell"
     private var activeCameraEntityId: String? = null
@@ -159,6 +161,12 @@ object RingNotification {
             activeDoorbellName = doorbellName
             activeCameraEntityId = cameraEntityId
             activeSnapshot = null
+            telecomCall = TelecomCall(
+                appContext,
+                doorbellName,
+                onSystemAnswer = { answerFromSystem(appContext, ringId) },
+                onSystemEnd = { decline(appContext, ringId) },
+            )
             existingActivity = activeCallActivity?.get()
             if (existingActivity != null) {
                 activeCallActivityRingId = ringId
@@ -242,7 +250,35 @@ object RingNotification {
             activity.isShowingCamera(cameraEntityId)
     }
 
-    private fun clearActiveRingLocked() {
+    fun hasTelecomCall(ringId: Long = activeRingId): Boolean = synchronized(this) {
+        ringId == activeRingId && telecomCall?.isLive == true
+    }
+
+    /** Answered on a headset, car or watch. */
+    private fun answerFromSystem(context: Context, ringId: Long) {
+        val activity: CallActivity?
+        val intent: Intent
+        synchronized(this) {
+            if (activeRingId != ringId) return
+            activity = activeCallActivity?.get()?.takeIf {
+                activeCallActivityRingId == ringId && !it.isFinishing && !it.isDestroyed
+            }
+            intent = callIntent(context, activeDoorbellName, activeCameraEntityId, ringId).putExtra("answer", true)
+        }
+        if (activity != null) {
+            activity.answerCall()
+            return
+        }
+        try {
+            context.startActivity(intent)
+        } catch (e: RuntimeException) {
+            Log.w("DoorbellCompanion", "Unable to open the call screen", e)
+        }
+    }
+
+    private fun clearActiveRingLocked(cause: Int = DisconnectCause.LOCAL) {
+        telecomCall?.end(cause)
+        telecomCall = null
         sharedCall?.let { main.post { it.close() } }
         sharedCall = null
         ringTimeoutRunnable?.let(main::removeCallbacks)
@@ -272,13 +308,17 @@ object RingNotification {
 
     /** Transfer the subscription to the answered activity before clearing the ringing UI. */
     internal fun answer(ringId: Long, activity: CallActivity): Boolean {
-        val call = synchronized(this) {
+        val call: SharedCall?
+        val telecom: TelecomCall?
+        synchronized(this) {
             if (activeRingId != ringId || ringId == 0L) return false
-            val pending = sharedCall
+            call = sharedCall
             sharedCall = null
+            telecom = telecomCall
+            telecomCall = null
             clearActiveRingLocked()
-            pending
         }
+        activity.acceptTelecomCall(telecom)
         stopRingingUi(activity, cancelPrewarm = false)
         if (call != null) activity.acceptSharedCall(call)
         return true
@@ -292,7 +332,7 @@ object RingNotification {
             }
             val pending = sharedCall
             sharedCall = null
-            dismissRing(context)
+            dismissRing(context, DisconnectCause.REJECTED)
             pending
         }
         call?.finish(completion) ?: completion()
@@ -302,17 +342,17 @@ object RingNotification {
         val join = synchronized(this) {
             if (activeRingId != ringId) return
             val call = sharedCall
-            dismissRing(context)
+            dismissRing(context, DisconnectCause.REMOTE)
             call.takeIf { active }
         }
         showCallResult(context, name, null, elsewhere = true, join = join)
     }
 
-    private fun dismissRing(context: Context) {
+    private fun dismissRing(context: Context, cause: Int) {
         val target = activeCallActivity?.get()
         activeCallActivity = null
         activeCallActivityRingId = 0L
-        clearActiveRingLocked()
+        clearActiveRingLocked(cause)
         stopRingingUi(context, cancelPrewarm = true)
         target?.finishFromRingEnd()
     }
@@ -326,7 +366,7 @@ object RingNotification {
             doorbellName = activeDoorbellName
             snapshot = activeSnapshot
             activityToDismiss = if (activeCallActivityRingId == ringId) activeCallActivity?.get() else null
-            clearActiveRingLocked()
+            clearActiveRingLocked(DisconnectCause.MISSED)
             if (activeCallActivityRingId == ringId) {
                 activeCallActivity = null
                 activeCallActivityRingId = 0L
@@ -505,6 +545,14 @@ object RingNotification {
             .putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL)
     }
 
+    private fun callIntent(context: Context, doorbellName: String, cameraEntityId: String?, ringId: Long) =
+        Intent(context, CallActivity::class.java)
+            .putExtra("doorbell_name", doorbellName)
+            .putExtra("camera_entity_id", cameraEntityId)
+            .putExtra(EXTRA_RING_ID, ringId)
+            .setAction("ring.$ringId")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+
     fun build(
         context: Context,
         looping: Boolean,
@@ -515,12 +563,7 @@ object RingNotification {
         ringId: Long = 0L,
     ): Notification {
         createChannel(context)
-        val intent = Intent(context, CallActivity::class.java)
-            .putExtra("doorbell_name", doorbellName)
-            .putExtra("camera_entity_id", cameraEntityId)
-            .putExtra(EXTRA_RING_ID, ringId)
-            .setAction("ring.$ringId")
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val intent = callIntent(context, doorbellName, cameraEntityId, ringId)
         val options = if (Build.VERSION.SDK_INT >= 35) ActivityOptions.makeBasic().apply {
             pendingIntentCreatorBackgroundActivityStartMode = ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
         }.toBundle() else null
