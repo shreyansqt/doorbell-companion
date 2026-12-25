@@ -75,6 +75,8 @@ jobs:
           if [ -n "$DEBUG_KEYSTORE" ]; then
             mkdir -p "$HOME/.android"
             printf %s "$DEBUG_KEYSTORE" | base64 -d > "$HOME/.android/debug.keystore"
+            # Without this, Gradle on the runner reads another folder and makes a random key.
+            echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
           fi
 
       - name: Build APK
