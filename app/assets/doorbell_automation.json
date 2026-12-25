@@ -31,7 +31,8 @@
                   "type": "doorbell_ring",
                   "ring_id": "{{ trigger.event.data.ring_id }}",
                   "camera_entity_id": "{{ trigger.event.data.doorbell.camera_entity_id }}",
-                  "doorbell_name": "{{ trigger.event.data.doorbell.doorbell_name }}"
+                  "doorbell_name": "{{ trigger.event.data.doorbell.doorbell_name }}",
+                  "hint": "{{ '' if states('sensor.doorbell_hint') in ['unknown', 'unavailable'] else states('sensor.doorbell_hint') }}"
                 }
               }
             }
