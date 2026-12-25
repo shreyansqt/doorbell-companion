@@ -71,7 +71,9 @@ class RingService : FirebaseMessagingService() {
             id.matches(Regex("r[0-9]{26}")) &&
                 HomeAssistantAuth.getEnabledDoorbells(this).any { it.cameraEntityId == camId }
         }
-        RingNotification.show(this, doorbellName, camId, sharedId)
+        // A short text from the ring, for example why the visitor rings. It replaces the doorbell name.
+        val hint = message.data["hint"]?.trim()?.take(100)?.takeIf { it.isNotEmpty() }
+        RingNotification.show(this, hint ?: doorbellName, camId, sharedId)
     }
 
     override fun onNewToken(token: String) {
