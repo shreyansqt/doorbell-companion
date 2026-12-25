@@ -73,6 +73,7 @@ class RingService : FirebaseMessagingService() {
         }
         // A short text from the ring, for example why the visitor rings. It replaces the doorbell name.
         val hint = message.data["hint"]?.trim()?.take(100)?.takeIf { it.isNotEmpty() }
+            ?: HomeAssistantAuth.doorbellHint(this)
         RingNotification.show(this, hint ?: doorbellName, camId, sharedId)
     }
 

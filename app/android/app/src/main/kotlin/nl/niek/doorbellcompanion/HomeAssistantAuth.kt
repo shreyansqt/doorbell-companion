@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -1404,6 +1405,30 @@ object HomeAssistantAuth {
             a.length() == b.length() && (0 until a.length()).all { i -> jsonEquals(a.opt(i), b.opt(i)) }
         else -> a == b
     }
+
+    // The hint is a short text about why the visitor rings. A push relay can drop data.hint,
+    // so the app reads it from Home Assistant. A slow or missing answer must not hold the ring.
+    fun doorbellHint(context: Context): String? {
+        val lookup = FutureTask {
+            val token = getAccessToken(context) ?: return@FutureTask null
+            val urls = endpoints(context)
+            val endpoint = urls.singleOrNull() ?: firstReachableEndpoint(urls, token) ?: return@FutureTask null
+            val request = haRequest(endpoint, token, "/api/states/sensor.doorbell_hint").get().build()
+            httpClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) JSONObject(response.body?.string().orEmpty()).optString("state") else null
+            }
+        }
+        Thread(lookup, "doorbell-hint").start()
+        return try {
+            lookup.get(HINT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                ?.trim()?.take(100)?.takeUnless { it.isEmpty() || it == "unknown" || it == "unavailable" }
+        } catch (e: Exception) {
+            Log.w("DoorbellCompanion", "No doorbell hint: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private const val HINT_TIMEOUT_MS = 1_500L
 
     fun doorbellPreview(context: Context, camera: String): ByteArray? {
         if (isPendingDisconnect(context) || camera in getDisabledCameraIds(context) ||
