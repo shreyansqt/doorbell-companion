@@ -1093,6 +1093,15 @@ object HomeAssistantAuth {
         cleanupCall(request).use { check(it.isSuccessful) }
     }
 
+    /** Asks Home Assistant to add the intercom to the next camera session. It waits for 15 seconds. */
+    fun requestTalk(context: Context, cameraEntityId: String) {
+        val (endpoint, token) = callConnection(context)
+        val data = JSONObject().put("camera_entity_id", cameraEntityId)
+        val request = haRequest(endpoint, token, "/api/events/doorbell_join_talk")
+            .post(data.toString().toRequestBody(jsonMedia)).build()
+        cleanupCall(request).use { check(it.isSuccessful) }
+    }
+
     internal fun runAction(context: Context, entityId: String, source: ActionSource) {
         val action = getAvailableActions(context).firstOrNull { it.entityId == entityId }
             ?: error("This action is no longer available in Home Assistant")

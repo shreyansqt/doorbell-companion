@@ -149,6 +149,14 @@ class CallActivity : Activity() {
     private var answered = false
     private var muted = false
     private var ringId: Long = 0L
+    /** Live View starts without the intercom. It joins when the user taps Talk. */
+    private enum class Talk { OFF, REQUESTING, CONNECTING, ON }
+    private var talk = Talk.OFF
+    /** Makes the reply to a replaced Talk request stale. */
+    private var talkRequest = 0
+    /** The renderer still shows the last picture of the previous session. */
+    private var holdingFrame = false
+    private val isLiveView get() = answered && ringId == 0L && !intent.hasExtra(RingNotification.EXTRA_JOIN_RING)
     private val backgroundAction get() = CallBackgroundAction.forSession(
         answered, ringId, intent.hasExtra(RingNotification.EXTRA_JOIN_RING),
     )
@@ -457,6 +465,7 @@ class CallActivity : Activity() {
         outState.putBoolean("muted", muted)
         outState.putBoolean("microphone_requested", microphoneRequested)
         outState.putLong("ring_id", ringId)
+        outState.putBoolean("talk", talk != Talk.OFF)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -611,7 +620,9 @@ class CallActivity : Activity() {
         }
 
         dismiss = CallButton(R.drawable.ic_call_end, "Decline", Color.parseColor("#E5383B")) { dismissCall() }
-        muteBtn = CallButton(R.drawable.ic_mic, "Mute", Color.argb(110, 255, 255, 255)) { toggleMute() }.apply {
+        muteBtn = CallButton(R.drawable.ic_mic, "Mute", Color.argb(110, 255, 255, 255)) {
+            if (isLiveView && talk != Talk.ON) startTalk() else toggleMute()
+        }.apply {
             visibility = View.GONE
         }
         answer = CallButton(R.drawable.ic_call, "Answer", Color.parseColor("#2DB84D")) {
@@ -716,6 +727,7 @@ class CallActivity : Activity() {
             // Focus can change after Android saves the stopped activity's state.
             val retryNeeded = retained?.retryNeeded ?: (sameProcessState?.getBoolean("audio_retry_needed") == true)
             answerCall(restored, retryNeeded = restored && retryNeeded)
+            if (restored && isLiveView && sameProcessState?.getBoolean("talk") == true) connectWithTalk()
         }
     }
 
@@ -739,6 +751,8 @@ class CallActivity : Activity() {
             if (!answered) finishFromRingEnd()
             return
         }
+        val wasLiveView = isLiveView
+        resetTalk()
         sharedCall?.finish()
         sharedCall = null
         acceptTelecomCall(null)
@@ -759,6 +773,10 @@ class CallActivity : Activity() {
             if (!incomingCamera.isNullOrBlank() && incomingCamera != activeCameraEntityId) {
                 releaseWebRtcView()
                 startHomeAssistantCamera(incomingCamera)
+            } else if (wasLiveView) {
+                // A Live View session can be video only. A new session for a ring has the intercom.
+                closeCameraConnection(keepFrame = true)
+                startHomeAssistantCamera(activeCameraEntityId)
             }
             answerCall()
         } else {
@@ -766,7 +784,7 @@ class CallActivity : Activity() {
             title.text = doorbellName
             setStatus("Connecting camera…")
             answer.visibility = View.VISIBLE
-            muteBtn.visibility = View.GONE
+            updateMuteButton()
             dismiss.update(R.drawable.ic_call_end, "Decline")
             releaseWebRtcView()
             startHomeAssistantCamera(incomingCamera)
@@ -776,6 +794,7 @@ class CallActivity : Activity() {
     private fun releaseWebRtcView() {
         main.removeCallbacks(retryWhenOnline)
         automaticRetryUsed = false
+        resetTalk()
         retryButton.visibility = View.GONE
         activeCameraEntityId = ""
         refreshActions()
@@ -784,9 +803,11 @@ class CallActivity : Activity() {
         closeCameraConnection()
     }
 
-    private fun closeCameraConnection() {
+    private fun closeCameraConnection(keepFrame: Boolean = false) {
         snapshotView.animate().cancel()
         snapshotView.alpha = 1f
+        holdingFrame = keepFrame && (holdingFrame || firstFrameRendered)
+        if (holdingFrame) snapshotView.visibility = View.GONE
         firstFrameRendered = false
         updateMotion()
         val previous = haRemote
@@ -795,8 +816,8 @@ class CallActivity : Activity() {
         remoteTrack?.removeSink(rotatedVideo)
         remoteTrack = null
         previous?.close()
-        muteBtn.visibility = View.GONE
-        if (rendererInitialized) {
+        updateMuteButton()
+        if (rendererInitialized && !keepFrame) {
             remoteVideo.release()
             rendererInitialized = false
         }
@@ -809,6 +830,13 @@ class CallActivity : Activity() {
 
     private fun onCameraFailure(failure: HomeAssistantRemote.Failure) {
         timing?.mark("camera_connection_failed", "retryable=${failure.retryable} sign_in_required=${failure.requiresSignIn}")
+        if (talk == Talk.CONNECTING) {
+            // Go back to video only.
+            talkFailed()
+            closeCameraConnection(keepFrame = true)
+            reconnectCamera()
+            return
+        }
         if (snapshotView.drawable != null) snapshotView.visibility = View.VISIBLE
         closeCameraConnection()
         if (!failure.retryable || automaticRetryUsed) {
@@ -826,7 +854,48 @@ class CallActivity : Activity() {
         timing?.mark("camera_reconnect_start")
         retryButton.visibility = View.GONE
         setStatus("Reconnecting camera…")
-        startHomeAssistantCamera(activeCameraEntityId, usePrewarm = false)
+        // The server forgets a Talk request, so each new session asks again.
+        if (talk != Talk.OFF) connectWithTalk()
+        else startHomeAssistantCamera(activeCameraEntityId, usePrewarm = false)
+    }
+
+    private fun startTalk() {
+        if (talk != Talk.OFF || activeCameraEntityId.isEmpty()) return
+        muted = false
+        microphoneRequested = false
+        connectWithTalk()
+    }
+
+    /** Asks for the intercom, then replaces the camera session and keeps the picture. */
+    private fun connectWithTalk() {
+        val camera = activeCameraEntityId
+        val request = ++talkRequest
+        talk = Talk.REQUESTING
+        updateMuteButton()
+        val appContext = applicationContext
+        HomeAssistantAuth.ioExecutor.execute {
+            val accepted = runCatching { HomeAssistantAuth.requestTalk(appContext, camera) }.isSuccess
+            main.post {
+                if (request != talkRequest || isFinishing || isDestroyed) return@post
+                if (accepted) talk = Talk.CONNECTING else talkFailed()
+                // After a failure, keep the running session. Without one, connect video only.
+                if (accepted || haRemote == null) {
+                    closeCameraConnection(keepFrame = true)
+                    startHomeAssistantCamera(camera, usePrewarm = false)
+                }
+            }
+        }
+    }
+
+    private fun resetTalk() {
+        talkRequest++
+        talk = Talk.OFF
+    }
+
+    private fun talkFailed() {
+        resetTalk()
+        updateMuteButton()
+        Toast.makeText(this, "Could not start talk", Toast.LENGTH_SHORT).show()
     }
 
     private fun startHomeAssistantCamera(intentCameraId: String?, usePrewarm: Boolean = true) {
@@ -852,13 +921,14 @@ class CallActivity : Activity() {
         haRemote = connection
         fun isCurrent() = !isDestroyed && !isFinishing && haRemote === connection
 
-        remoteVideo.init(WebRtcEngine.egl.eglBaseContext, null)
+        if (!rendererInitialized) remoteVideo.init(WebRtcEngine.egl.eglBaseContext, null)
         // SurfaceEglRenderer reports onFirstFrameRendered before queuing the draw.
         // A zero-scale listener runs once after the buffer swap without reading back a bitmap.
         remoteVideo.addFrameListener({
             remoteVideo.postOnAnimation {
                 if (!isCurrent()) return@postOnAnimation
                 firstFrameRendered = true
+                holdingFrame = false
                 timing?.mark("first_frame_rendered")
                 val ms = SystemClock.elapsedRealtime() - callStart
                 Log.i("DoorbellCompanion", "HA video first frame after $ms ms")
@@ -909,16 +979,14 @@ class CallActivity : Activity() {
             },
             micStateListener = { micActive ->
                 runOnUiThread {
-                    if (isCurrent() && answered) {
-                        muteBtn.visibility = if (micActive) View.VISIBLE else View.GONE
-                    }
+                    if (isCurrent()) updateMuteButton()
                 }
             },
             snapshotListener = { bitmap ->
                 runOnUiThread {
                     if (!isCurrent()) return@runOnUiThread
                     snapshotView.setImageBitmap(bitmap)
-                    if (!firstFrameRendered) {
+                    if (!firstFrameRendered && !holdingFrame) {
                         val ms = SystemClock.elapsedRealtime() - callStart
                         timing?.mark("snapshot_rendered")
                         snapshotView.visibility = View.VISIBLE
@@ -931,6 +999,17 @@ class CallActivity : Activity() {
                 { bitmap -> RingNotification.recordSnapshot(currentRingId, bitmap) }
             } else {
                 null
+            },
+            answerListener = { hasAudio ->
+                runOnUiThread {
+                    if (!isCurrent() || talk != Talk.CONNECTING) return@runOnUiThread
+                    if (hasAudio) {
+                        talk = Talk.ON
+                        updateMuteButton()
+                    } else {
+                        talkFailed()
+                    }
+                }
             },
         )
 
@@ -965,7 +1044,13 @@ class CallActivity : Activity() {
     }
 
     private fun updateMuteButton() {
+        if (isLiveView && talk != Talk.ON) {
+            muteBtn.update(R.drawable.ic_mic, if (talk == Talk.OFF) "Talk" else "Connecting…")
+            muteBtn.visibility = View.VISIBLE
+            return
+        }
         muteBtn.update(if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic, if (muted) "Unmute" else "Mute")
+        muteBtn.visibility = if (answered && haRemote?.isMicAttached() == true) View.VISIBLE else View.GONE
     }
 
     internal val isOnScreen get() = callVisible
@@ -1240,7 +1325,7 @@ class CallActivity : Activity() {
         if (retryNeeded) updateAudioControls() else startAnsweredAudio()
         answerCamera()
         title.text = doorbellName
-        muteBtn.visibility = if (haRemote?.isMicAttached() == true) View.VISIBLE else View.GONE
+        updateMuteButton()
         dismiss.update(R.drawable.ic_call_end, "Hang up")
     }
 
