@@ -6,6 +6,10 @@ import 'package:material_ui/material_ui.dart';
 
 const _appName = 'Doorbell Companion';
 
+/// Clockwise turns offered for the camera picture. Keep the default in step with the native code.
+const cameraRotations = [0, 90, 180, 270];
+const defaultCameraRotation = 90;
+
 void main() {
   LicenseRegistry.addLicense(() async* {
     final notice = await rootBundle.loadString('assets/fonts/MDI-LICENSE');
@@ -148,6 +152,7 @@ class AppStatus {
     this.microphoneGranted = false,
     this.fullScreenGranted = true,
     this.followMotion = false,
+    this.cameraRotation = defaultCameraRotation,
     this.pushReady = false,
     this.pushError,
     this.snapshotNotifications,
@@ -171,6 +176,9 @@ class AppStatus {
   final bool microphoneGranted;
   final bool fullScreenGranted;
   final bool followMotion;
+
+  /// Degrees the app turns the camera picture clockwise, for a camera mounted on its side.
+  final int cameraRotation;
   final bool pushReady;
   final String? pushError;
 
@@ -209,6 +217,7 @@ class AppStatus {
       microphoneGranted: map['microphoneGranted'] == true,
       fullScreenGranted: map['fullScreenGranted'] != false,
       followMotion: map['followMotion'] == true,
+      cameraRotation: map['cameraRotation'] as int? ?? defaultCameraRotation,
       pushReady: map['pushReady'] == true,
       pushError: map['pushError'] as String?,
       snapshotNotifications: map['snapshotNotifications'] as String?,
@@ -470,6 +479,16 @@ class DoorbellCompanionController extends ChangeNotifier {
   Future<String?> setFollowMotion(bool enabled) async {
     try {
       final raw = await _channel.invokeMapMethod<Object?, Object?>('setFollowMotion', {'enabled': enabled});
+      if (raw != null) _applyStatus(raw);
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? 'Could not update video settings';
+    }
+  }
+
+  Future<String?> setCameraRotation(int degrees) async {
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>('setCameraRotation', {'degrees': degrees});
       if (raw != null) _applyStatus(raw);
       return null;
     } on PlatformException catch (e) {
@@ -1029,6 +1048,7 @@ class _ConnectedBody extends StatelessWidget {
               _DoorbellCard(
                 doorbell: db,
                 preview: controller._previews[db.cameraEntityId],
+                rotation: st.cameraRotation,
                 countdown: controller.testPushCamera == db.cameraEntityId ? controller.testSeconds : null,
                 canRing: canRing,
                 onView: () async {
@@ -1053,6 +1073,7 @@ class _DoorbellCard extends StatelessWidget {
   const _DoorbellCard({
     required this.doorbell,
     required this.preview,
+    required this.rotation,
     required this.countdown,
     required this.canRing,
     required this.onView,
@@ -1061,6 +1082,7 @@ class _DoorbellCard extends StatelessWidget {
 
   final DoorbellItem doorbell;
   final _Preview? preview;
+  final int rotation;
   final int? countdown;
   final bool canRing;
   final VoidCallback onView;
@@ -1087,7 +1109,7 @@ class _DoorbellCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _CameraPreview(name: doorbell.name, preview: preview, onView: onView),
+          _CameraPreview(name: doorbell.name, preview: preview, rotation: rotation, onView: onView),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: LayoutBuilder(
@@ -1111,10 +1133,11 @@ class _DoorbellCard extends StatelessWidget {
 }
 
 class _CameraPreview extends StatelessWidget {
-  const _CameraPreview({required this.name, required this.preview, required this.onView});
+  const _CameraPreview({required this.name, required this.preview, required this.rotation, required this.onView});
 
   final String name;
   final _Preview? preview;
+  final int rotation;
   final VoidCallback onView;
 
   @override
@@ -1123,11 +1146,14 @@ class _CameraPreview extends StatelessWidget {
     final scheme = theme.colorScheme;
     final snapshot = preview?.snapshot;
     final loading = preview == null || preview!.pending != null;
+    // A picture turned on its side is tall. A taller card crops less of it.
+    final tall = snapshot != null && rotation % 180 != 0;
 
     Widget frame(String detail, [Widget? image]) => Stack(
       fit: StackFit.passthrough,
       children: [
-        if (image != null) Positioned.fill(child: image),
+        // RotatedBox turns the layout too, so the centre crop applies to the upright picture.
+        if (image != null) Positioned.fill(child: RotatedBox(quarterTurns: rotation ~/ 90, child: image)),
         Container(
           alignment: Alignment.bottomLeft,
           padding: const EdgeInsets.all(16),
@@ -1180,7 +1206,11 @@ class _CameraPreview extends StatelessWidget {
       label: 'View live',
       child: LayoutBuilder(
         builder: (context, constraints) => ConstrainedBox(
-          constraints: BoxConstraints(minHeight: (constraints.maxWidth * 9 / 16).clamp(0.0, 360.0)),
+          constraints: BoxConstraints(
+            minHeight: tall
+                ? (constraints.maxWidth * 4 / 3).clamp(0.0, 480.0)
+                : (constraints.maxWidth * 9 / 16).clamp(0.0, 360.0),
+          ),
           child: snapshot == null
               ? frame(loading ? 'Loading preview…' : 'Preview unavailable')
               : Image(
@@ -1710,6 +1740,23 @@ class SettingsScreen extends StatelessWidget {
               const _SectionHeader('Video'),
               _DividedCard(
                 children: [
+                  ListTile(
+                    leading: const Icon(Icons.rotate_90_degrees_cw_outlined),
+                    title: const Text('Camera rotation'),
+                    subtitle: const Text('Turns the picture clockwise.'),
+                    trailing: DropdownButton<int>(
+                      value: st.cameraRotation,
+                      items: [
+                        for (final degrees in cameraRotations)
+                          DropdownMenuItem(value: degrees, child: Text('$degrees°')),
+                      ],
+                      onChanged: (degrees) async {
+                        if (degrees == null) return;
+                        final err = await controller.setCameraRotation(degrees);
+                        if (err != null && context.mounted) _showMessage(context, err);
+                      },
+                    ),
+                  ),
                   SwitchListTile(
                     secondary: const Icon(Icons.center_focus_strong),
                     title: const Text('Follow motion'),
