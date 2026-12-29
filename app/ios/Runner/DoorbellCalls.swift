@@ -437,7 +437,8 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
   }
 
   private func openCamera(_ bell: Doorbell, id: UUID, shared: SharedCall?, startMuted: Bool) {
-    let media = CameraCall(bell: bell, home: home, refreshTalkback: shared == nil)
+    // Without a ring this is Live View, which starts without the intercom.
+    let media = CameraCall(bell: bell, home: home, refreshTalkback: shared == nil, liveView: shared == nil)
     media.setMuted(startMuted)
     active = Incoming(id: id, media: media, usesCallKit: false, shared: shared, answered: true)
     configureAudioSession()

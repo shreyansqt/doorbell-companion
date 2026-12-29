@@ -38,6 +38,16 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   private var acceptsAudio = false
   private var answered = false
   private(set) var muted = false
+  /// Live View starts without the intercom. It joins when the user taps Talk.
+  private enum Talk { case off, requesting, connecting, on }
+  private let liveView: Bool
+  private var talk = Talk.off
+  private var talkTask: Task<Void, Never>?
+  var showsTalk: Bool { liveView && talk != .on }
+  var talkPending: Bool { talk == .requesting || talk == .connecting }
+  /// The call screen keeps the last picture until the next session draws one.
+  private(set) var keepsPicture = false
+  var talkDidFail: (() -> Void)?
   private let startedAt = ProcessInfo.processInfo.systemUptime
   private var firstFrameLogged = false
   private(set) var video: RTCVideoTrack?
@@ -59,12 +69,14 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     bell: Doorbell,
     home: HomeAssistant,
     refreshTalkback: Bool = false,
+    liveView: Bool = false,
     workerTimeMs: Int64? = nil,
     eventTimeMs: Int64? = nil
   ) {
     self.bell = bell
     self.home = home
     self.refreshTalkback = refreshTalkback
+    self.liveView = liveView
     super.init()
     let wallMs = Int64(Date().timeIntervalSince1970 * 1000)
     NSLog("Doorbell Companion timing: push_received elapsed_ms=0 wall_ms=%lld event_ms=%lld worker_ms=%lld",
@@ -98,6 +110,15 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
 
   private func connectionFailed(_ message: String, retryable: Bool, requiresSignIn: Bool = false) {
     mark("camera_connection_failed")
+    if talk == .connecting {
+      // Go back to video only.
+      keepsPicture = true
+      failTalk()
+      resetConnection()
+      restart()
+      return
+    }
+    keepsPicture = false
     resetConnection()
     guard retryable, !automaticRetryUsed else {
       showFailure(message, canRetry: !requiresSignIn)
@@ -139,13 +160,75 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     reconnect()
   }
 
+  // The server forgets a Talk request, so each new session asks again.
   private func reconnect() {
+    if talk == .off { restart() } else { requestTalk() }
+  }
+
+  private func restart() {
     retryTask = nil
     canRetry = false
     status = "Reconnecting camera…"
     mark("camera_reconnect_start")
     didChange?()
     start()
+  }
+
+  func startTalk() {
+    guard liveView, talk == .off else { return }
+    muted = false
+    requestTalk()
+  }
+
+  /// Asks for the intercom, then replaces the camera session.
+  private func requestTalk() {
+    talkTask?.cancel()
+    talk = .requesting
+    didChange?()
+    talkTask = Task { [weak self, home, camera = bell.camera] in
+      var accepted = true
+      do { try await home.requestTalk(camera: camera) } catch {
+        NSLog("Doorbell Companion talk: %@", error.localizedDescription)
+        accepted = false
+      }
+      guard !Task.isCancelled, let self else { return }
+      if accepted {
+        talk = .connecting
+        keepsPicture = true
+        retryTask?.cancel()
+        requestMicrophoneIfNeeded()
+        resetConnection()
+        restart()
+      } else {
+        failTalk()
+        // Keep the running session. Without one, connect video only.
+        if connectionTask == nil {
+          retryTask?.cancel()
+          restart()
+        }
+      }
+    }
+  }
+
+  private func failTalk() {
+    talk = .off
+    talkDidFail?()
+    didChange?()
+  }
+
+  /// False for a video-only session: the server left the audio section out or inactive.
+  private static func answerHasAudio(_ sdp: String) -> Bool {
+    var audio = false
+    var found = false
+    for line in sdp.components(separatedBy: .newlines) {
+      if line.hasPrefix("m=") {
+        audio = line.hasPrefix("m=audio ") && !line.hasPrefix("m=audio 0 ")
+        found = found || audio
+      } else if audio && line == "a=inactive" {
+        return false
+      }
+    }
+    return found
   }
 
   private func buildPeerAndOffer(iceServers serverData: [JSON],
@@ -350,6 +433,9 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
         try requireAttempt(current)
         remoteCandidates.removeAll()
         mark("remote_description_set")
+        if talk == .connecting {
+          if Self.answerHasAudio(answer) { talk = .on } else { failTalk() }
+        }
         updateMicrophone()
       case "candidate":
         guard let data = event["candidate"] as? JSON, let sdp = data["candidate"] as? String,
@@ -501,6 +587,10 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     mark("camera_closed")
     retryTask?.cancel()
     retryTask = nil
+    talkTask?.cancel()
+    talkTask = nil
+    talkDidFail = nil
+    keepsPicture = false
     resetConnection()
     audioActive = false
     RTCAudioSession.sharedInstance().isAudioEnabled = false
@@ -544,6 +634,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   func renderedFirstFrame() {
     guard !firstFrameLogged else { return }
     firstFrameLogged = true
+    keepsPicture = false
     snapshotTask?.cancel()
     snapshotTask = nil
     mark("first_frame")
@@ -744,6 +835,8 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private let topShade = GradientView(colors: [UIColor(white: 0, alpha: 0.7), .clear])
   private let bottomShade = GradientView(colors: [.clear, UIColor(white: 0, alpha: 0.75)])
   private var track: RTCVideoTrack?
+  /// The previous session's view. It stays on screen until the new one draws.
+  private var staleVideo: RTCMTLVideoView?
   private var renderer: RotatedRenderer?
   private var motion: MotionSink?
   private var videoSize = CGSize.zero
@@ -822,8 +915,10 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     header.spacing = 10
 
     muteButton.addAction(UIAction { [weak self] _ in
-      self?.toggleMuteAction()
+      guard let self else { return }
+      if self.call.showsTalk { self.call.startTalk() } else { self.toggleMuteAction() }
     }, for: .touchUpInside)
+    call.talkDidFail = { [weak self] in self?.showActionMessage("Could not start talk") }
     let endButton = CallControl(symbol: "phone.down.fill", title: "End", color: .systemRed)
     endButton.addAction(UIAction { [weak self] _ in self?.endCall() }, for: .touchUpInside)
     let buttons = UIStackView(arrangedSubviews: [muteButton, endButton])
@@ -987,7 +1082,17 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     }
   }
 
+  private func removeStaleVideo() {
+    staleVideo?.removeFromSuperview()
+    staleVideo = nil
+  }
+
   func detach() {
+    removeStaleVideo()
+    detachTrack()
+  }
+
+  private func detachTrack() {
     stopMotion()
     snapshot.layer.removeAllAnimations()
     snapshot.alpha = 1
@@ -1100,19 +1205,30 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     live = call.status == "Live"
     statusDot.backgroundColor = live ? .systemGreen : .systemOrange
     retryButton.isHidden = !call.canRetry
-    muteButton.isHidden = !call.canMute
-    muteButton.update(symbol: call.muted ? "mic.slash.fill" : "mic.fill",
-                      title: call.muted ? "Unmute" : "Mute")
+    if call.showsTalk {
+      muteButton.isHidden = false
+      muteButton.update(symbol: "mic.fill", title: call.talkPending ? "Connecting…" : "Talk")
+    } else {
+      muteButton.isHidden = !call.canMute
+      muteButton.update(symbol: call.muted ? "mic.slash.fill" : "mic.fill",
+                        title: call.muted ? "Unmute" : "Mute")
+    }
+    if !call.keepsPicture { removeStaleVideo() }
     if track !== call.video {
-      detach()
-      snapshot.isHidden = false
+      if call.keepsPicture, videoSize != .zero, let previous = video {
+        removeStaleVideo()
+        staleVideo = previous
+        video = nil
+      }
+      detachTrack()
+      snapshot.isHidden = staleVideo != nil
       if let track = call.video {
         // A new renderer reports its first video size even when the retry keeps the old resolution.
         let video = RTCMTLVideoView()
         self.video = video
         self.track = track
         video.delegate = self
-        view.insertSubview(video, belowSubview: snapshot)
+        view.insertSubview(video, belowSubview: staleVideo ?? snapshot)
         applyContentMode()
         let renderer = RotatedRenderer(target: video, degrees: CameraRotation.degrees)
         self.renderer = renderer
@@ -1132,6 +1248,15 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
       self.positionVideo()
       guard firstSize else { return }
       self.call.renderedFirstFrame()
+      if let stale = self.staleVideo {
+        self.staleVideo = nil
+        // Like the snapshot below, wait for Metal's first draw.
+        UIView.animate(withDuration: 0.12, delay: 1.0 / 30, options: [.allowUserInteraction]) {
+          stale.alpha = 0
+        } completion: { _ in
+          stale.removeFromSuperview()
+        }
+      }
       guard self.snapshot.image != nil else {
         self.snapshot.isHidden = true
         return

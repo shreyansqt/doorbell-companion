@@ -856,6 +856,15 @@ final class HomeAssistant {
                           token: token, json: data)
   }
 
+  /// Asks Home Assistant to add the intercom to the next camera session. It waits for 15 seconds.
+  func requestTalk(camera: String) async throws {
+    guard !pendingDisconnect else { throw DoorbellCompanionError("Sign in to Home Assistant first") }
+    let token = try await accessToken()
+    let endpoint = try await reachableEndpoint(token: token)
+    _ = try await request(at: endpoint, path: "api/events/doorbell_join_talk",
+                          token: token, json: ["camera_entity_id": camera])
+  }
+
   func testPush(bell: Doorbell) async throws {
     let token = try await accessToken()
     let endpoint = try await reachableEndpoint(token: token)
