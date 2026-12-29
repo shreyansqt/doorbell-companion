@@ -15,8 +15,11 @@ import kotlin.math.ceil
 import kotlin.math.max
 
 /** A second sink only while filling the screen. Playback never waits for the detector. */
-internal class MotionSink(private val track: VideoTrack, private val video: SurfaceViewRenderer) :
-    VideoSink, Choreographer.FrameCallback {
+internal class MotionSink(
+    private val track: VideoTrack,
+    private val video: SurfaceViewRenderer,
+    private val extraRotation: Int,
+) : VideoSink, Choreographer.FrameCallback {
     companion object {
         init { System.loadLibrary("motion") }
     }
@@ -70,9 +73,11 @@ internal class MotionSink(private val track: VideoTrack, private val video: Surf
         HomeAssistantAuth.ioExecutor.execute {
             try {
                 val buffer = frame.buffer
+                // Detect in the upright picture that the user sees.
+                val rotation = (frame.rotation + extraRotation) % 360
                 // Scale textures before GPU readback. CPU-backed frames already have a Y plane.
                 val small = if (buffer is VideoFrame.TextureBuffer) {
-                    val rotated = frame.rotation % 180 != 0
+                    val rotated = rotation % 180 != 0
                     buffer.cropAndScale(0, 0, buffer.width, buffer.height,
                         if (rotated) 120 else 160, if (rotated) 160 else 120)
                 } else null
@@ -80,11 +85,12 @@ internal class MotionSink(private val track: VideoTrack, private val video: Surf
                     ?: return@execute
                 try {
                     sample(tracker, pixels.dataY, pixels.strideY, pixels.width, pixels.height,
-                        frame.rotation, now, focus)
+                        rotation, now, focus)
                 } finally {
                     pixels.release()
                 }
-                val ratio = frame.rotatedWidth.toFloat() / frame.rotatedHeight
+                val ratio = if (rotation % 180 == 0) buffer.width.toFloat() / buffer.height
+                    else buffer.height.toFloat() / buffer.width
                 val fx = focus[0]
                 val fy = focus[1]
                 video.post {

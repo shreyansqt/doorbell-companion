@@ -258,6 +258,11 @@ class MainActivity : FlutterActivity() {
                     result.success(buildStatusMap())
                 }
 
+                "setCameraRotation" -> {
+                    CameraRotation.set(this, call.argument<Int>("degrees") ?: 0)
+                    result.success(buildStatusMap())
+                }
+
                 "setDoorbellEnabled" -> {
                     val entityId = call.argument<String>("cameraEntityId")
                     val enabled = call.argument<Boolean>("enabled") ?: true
@@ -483,6 +488,7 @@ class MainActivity : FlutterActivity() {
             "actionIcons" to HomeAssistantAuth.getActionIcons(this),
             "lockScreenEntityIds" to HomeAssistantAuth.getLockScreenEntityIds(this).toList(),
             "followMotion" to prefs.getBoolean("followMotion", false),
+            "cameraRotation" to CameraRotation.get(this),
             "notificationsGranted" to notifGranted,
             "microphoneGranted" to micGranted,
             "fullScreenGranted" to fullScreenGranted,
