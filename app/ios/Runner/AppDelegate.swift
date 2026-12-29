@@ -113,6 +113,9 @@ import UserNotifications
     case "setFollowMotion":
       UserDefaults.standard.set(arguments["enabled"] as? Bool == true, forKey: "followMotion")
       result(status())
+    case "setCameraRotation":
+      CameraRotation.degrees = arguments["degrees"] as? Int ?? 0
+      result(status())
     case "setDoorbellEnabled":
       if let camera = arguments["cameraEntityId"] as? String, let enabled = arguments["enabled"] as? Bool {
         home.setEnabled(camera, enabled)
@@ -243,6 +246,7 @@ import UserNotifications
       "globalActionEntityIds": home.globalActions,
       "actionIcons": home.actionIcons,
       "followMotion": UserDefaults.standard.bool(forKey: "followMotion"),
+      "cameraRotation": CameraRotation.degrees,
       "microphoneGranted": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
       "pushReady": pushReady,
     ]

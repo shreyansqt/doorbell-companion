@@ -225,10 +225,12 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
         }
         return nil
       }
-      guard !Task.isCancelled, let data, let image = UIImage(data: data) else { return }
+      guard !Task.isCancelled, let data, let decoded = UIImage(data: data) else { return }
+      // Turned here once, so the call screen and the notifications get the same picture.
+      let (image, bytes) = CameraRotation.apply(to: decoded, data: data)
       let ready = snapshotReady
       snapshotReady = nil
-      ready?(data)
+      ready?(bytes)
       guard !firstFrameLogged else { return }
       snapshot = image
       mark("snapshot_ready")
@@ -607,12 +609,75 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
 }
 
+/// Degrees the app turns the camera picture clockwise, for a camera mounted on its side.
+enum CameraRotation {
+  private static let key = "cameraRotation"
+
+  static var degrees: Int {
+    get { UserDefaults.standard.object(forKey: key) as? Int ?? 90 }
+    set {
+      if [0, 90, 180, 270].contains(newValue) { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+  }
+
+  /// Returns the upright still picture and its encoded bytes. The pixels turn, not only the metadata.
+  static func apply(to image: UIImage, data: Data) -> (UIImage, Data) {
+    let orientation: UIImage.Orientation
+    switch degrees {
+    case 90: orientation = .right
+    case 180: orientation = .down
+    case 270: orientation = .left
+    default: return (image, data)
+    }
+    guard let pixels = image.cgImage else { return (image, data) }
+    let turned = UIImage(cgImage: pixels, scale: 1, orientation: orientation)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    let upright = UIGraphicsImageRenderer(size: turned.size, format: format).image { _ in turned.draw(at: .zero) }
+    guard let bytes = upright.jpegData(compressionQuality: 0.9) else { return (image, data) }
+    return (upright, bytes)
+  }
+}
+
+/// Turns each frame before the Metal view, so that its aspect fill crops the upright picture.
+private final class RotatedRenderer: NSObject, RTCVideoRenderer {
+  private let target: RTCVideoRenderer
+  private let degrees: Int
+
+  init(target: RTCVideoRenderer, degrees: Int) {
+    self.target = target
+    self.degrees = degrees
+  }
+
+  // WebRTC reports the size with the stream's own rotation. Add ours.
+  func setSize(_ size: CGSize) {
+    target.setSize(degrees % 180 == 0 ? size : CGSize(width: size.height, height: size.width))
+  }
+
+  func renderFrame(_ frame: RTCVideoFrame?) {
+    guard let frame,
+          let rotation = RTCVideoRotation(rawValue: (frame.rotation.rawValue + degrees) % 360) else {
+      target.renderFrame(frame)
+      return
+    }
+    let turned = RTCVideoFrame(buffer: frame.buffer, rotation: rotation, timeStampNs: frame.timeStampNs)
+    turned.timeStamp = frame.timeStamp
+    target.renderFrame(turned)
+  }
+}
+
 /// Samples the full track independently of the Metal renderer. Never queue stale frames.
 private final class MotionSink: NSObject, RTCVideoRenderer {
   private let available = DispatchSemaphore(value: 1)
   private var nextSample: Int64 = 0
   private var tracker = MotionTracker()
   var onFocus: (@MainActor (MotionSink, CGPoint) -> Void)?
+  private let extraRotation: Int
+
+  init(extraRotation: Int) {
+    self.extraRotation = extraRotation
+  }
 
   func setSize(_ size: CGSize) {}
 
@@ -633,7 +698,8 @@ private final class MotionSink: NSObject, RTCVideoRenderer {
   }
 
   private func sample(_ frame: RTCVideoFrame, ms: Int64) {
-    let rotation = Int32(frame.rotation.rawValue)
+    // Detect in the upright picture that the user sees.
+    let rotation = Int32((frame.rotation.rawValue + extraRotation) % 360)
     if let buffer = frame.buffer as? RTCCVPixelBuffer, CVPixelBufferIsPlanar(buffer.pixelBuffer) {
       // Read only luma on hardware-decoded frames, respecting any decoder crop.
       let pixels = buffer.pixelBuffer
@@ -678,6 +744,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private let topShade = GradientView(colors: [UIColor(white: 0, alpha: 0.7), .clear])
   private let bottomShade = GradientView(colors: [.clear, UIColor(white: 0, alpha: 0.75)])
   private var track: RTCVideoTrack?
+  private var renderer: RotatedRenderer?
   private var motion: MotionSink?
   private var videoSize = CGSize.zero
   private var focus = CGPoint(x: 0.5, y: 0.5)
@@ -925,10 +992,9 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     snapshot.layer.removeAllAnimations()
     snapshot.alpha = 1
     videoSize = .zero
-    if let video {
-      track?.remove(video)
-      video.removeFromSuperview()
-    }
+    if let renderer { track?.remove(renderer) }
+    renderer = nil
+    video?.removeFromSuperview()
     track = nil
     video = nil
   }
@@ -962,7 +1028,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     stopMotion()
     guard fillsScreen, let track, videoSize != .zero,
           UserDefaults.standard.bool(forKey: "followMotion") else { return }
-    let sink = MotionSink()
+    let sink = MotionSink(extraRotation: CameraRotation.degrees)
     sink.onFocus = { [weak self] source, point in
       guard let self, self.motion === source, point != self.focus else { return }
       self.focus = point
@@ -1048,7 +1114,9 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
         video.delegate = self
         view.insertSubview(video, belowSubview: snapshot)
         applyContentMode()
-        track.add(video)
+        let renderer = RotatedRenderer(target: video, degrees: CameraRotation.degrees)
+        self.renderer = renderer
+        track.add(renderer)
       }
     }
     snapshot.image = snapshot.isHidden ? nil : call.snapshot
