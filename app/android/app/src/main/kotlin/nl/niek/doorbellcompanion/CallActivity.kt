@@ -40,6 +40,8 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoFrame
+import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 
 class CallActivity : Activity() {
@@ -90,6 +92,13 @@ class CallActivity : Activity() {
     }
     private lateinit var remoteVideo: SurfaceViewRenderer
     private lateinit var snapshotView: ImageView
+
+    @Volatile private var videoRotation = 0
+    /** Turns each frame before the renderer, so that its aspect fill crops the upright picture. */
+    private val rotatedVideo = VideoSink { frame ->
+        // The renderer retains the buffer itself, so this wrapper needs no release.
+        remoteVideo.onFrame(VideoFrame(frame.buffer, (frame.rotation + videoRotation) % 360, frame.timestampNs))
+    }
     private var backCallback: OnBackInvokedCallback? = null
     private lateinit var retryButton: Button
     private val main = Handler(Looper.getMainLooper())
@@ -235,7 +244,7 @@ class CallActivity : Activity() {
         motion?.close()
         motion = null
         if (fillScreen && firstFrameRendered && HomeAssistantAuth.prefs(this).getBoolean("followMotion", false)) {
-            motion = remoteTrack?.let { MotionSink(it, remoteVideo) }
+            motion = remoteTrack?.let { MotionSink(it, remoteVideo, videoRotation) }
         }
     }
 
@@ -783,7 +792,7 @@ class CallActivity : Activity() {
         val previous = haRemote
         if (!answered) focus.stop()
         haRemote = null
-        remoteTrack?.removeSink(remoteVideo)
+        remoteTrack?.removeSink(rotatedVideo)
         remoteTrack = null
         previous?.close()
         muteBtn.visibility = View.GONE
@@ -834,6 +843,7 @@ class CallActivity : Activity() {
             return
         }
         activeCameraEntityId = entityId
+        videoRotation = CameraRotation.get(this)
         refreshActions()
 
         WebRtcEngine.ensureReady(applicationContext)
@@ -873,9 +883,9 @@ class CallActivity : Activity() {
             videoListener = { track ->
                 runOnUiThread {
                     if (isCurrent() && rendererInitialized) {
-                        remoteTrack?.removeSink(remoteVideo)
+                        remoteTrack?.removeSink(rotatedVideo)
                         remoteTrack = track
-                        track.addSink(remoteVideo)
+                        track.addSink(rotatedVideo)
                         updateMotion()
                         if (!firstFrameRendered && snapshotView.visibility != View.VISIBLE) {
                             setStatus("Starting live video…")
@@ -963,6 +973,12 @@ class CallActivity : Activity() {
     override fun onStart() {
         super.onStart()
         callVisible = true
+        // The setting can change while an answered call is in the background.
+        val rotation = CameraRotation.get(this)
+        if (rotation != videoRotation) {
+            videoRotation = rotation
+            if (::remoteVideo.isInitialized) updateMotion()
+        }
         updateListening()
     }
 

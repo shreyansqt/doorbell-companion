@@ -423,7 +423,9 @@ class HomeAssistantRemote(
                         if (!resp.isSuccessful || closed || !needsSnapshot() || snapshotDelivered.get()) return
                         val bytes = try { resp.body?.bytes() } catch (_: Exception) { null } ?: return
                         if (bytes.isEmpty() || closed || !needsSnapshot()) return
-                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return
+                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return
+                        // Turned here once, so the call screen and the notifications get the same picture.
+                        val bmp = CameraRotation.rotate(context, decoded)
                         if (!closed && needsSnapshot() && snapshotDelivered.compareAndSet(false, true)) {
                             timing?.mark("snapshot_loaded", "endpoint=$label bytes=${bytes.size} size=${bmp.width}x${bmp.height}")
                             cancelSnapshotCalls()
