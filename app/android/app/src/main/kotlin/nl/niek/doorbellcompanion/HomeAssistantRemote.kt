@@ -170,6 +170,9 @@ class HomeAssistantRemote(
     @Volatile private var status: (String) -> Unit = {}
     @Volatile private var onMicState: (Boolean) -> Unit = {}
     @Volatile private var onSnapshot: (Bitmap) -> Unit = {}
+    @Volatile private var onAnswer: (Boolean) -> Unit = {}
+    /** False for a video-only session: the server left the audio section out or inactive. */
+    @Volatile private var serverHasAudio = false
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val timing = CallTiming.current
@@ -273,7 +276,9 @@ class HomeAssistantRemote(
         micStateListener: (Boolean) -> Unit = {},
         snapshotListener: (Bitmap) -> Unit = {},
         ringSnapshotListener: ((Bitmap) -> Unit)? = null,
+        answerListener: (Boolean) -> Unit = {},
     ) {
+        onAnswer = answerListener
         onVideo = videoListener
         onAudioAvailable = audioListener
         status = statusListener
@@ -615,6 +620,7 @@ class HomeAssistantRemote(
                             if (sdp != null && !remoteDescriptionSet) {
                                 timing?.mark("ha_answer")
                                 serverAcceptsMic = answerAcceptsClientAudio(sdp)
+                                serverHasAudio = answerHasAudio(sdp)
                                 peer?.setRemoteDescription(object : SimpleSdpObserver() {
                                     override fun onSetSuccess() {
                                         schedule {
@@ -622,6 +628,7 @@ class HomeAssistantRemote(
                                             pendingRemoteCandidates.forEach { peer?.addIceCandidate(it) }
                                             pendingRemoteCandidates.clear()
                                             if (answered) applyAnsweredAudioState()
+                                            onAnswer(serverHasAudio)
                                         }
                                     }
                                     override fun onSetFailure(error: String) {
@@ -913,7 +920,7 @@ class HomeAssistantRemote(
     private fun applyAnsweredAudioState() {
         if (!talkback || !serverAcceptsMic) {
             setMicAttached(false)
-            reportStatus("Connected • Live audio (1-way)")
+            reportStatus(if (serverHasAudio) "Connected • Live audio (1-way)" else "Connected • Video only")
             return
         }
         if (!microphoneAllowed) {
@@ -961,6 +968,21 @@ class HomeAssistantRemote(
             }
         }
         return false
+    }
+
+    private fun answerHasAudio(sdp: String): Boolean {
+        var inAudio = false
+        var found = false
+        for (rawLine in sdp.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.startsWith("m=")) {
+                inAudio = line.startsWith("m=audio ") && !line.startsWith("m=audio 0 ")
+                if (inAudio) found = true
+            } else if (inAudio && line == "a=inactive") {
+                return false
+            }
+        }
+        return found
     }
 
     private fun hasTurnCredentials(rawJson: String): Boolean =
